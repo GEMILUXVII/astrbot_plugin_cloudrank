@@ -154,9 +154,6 @@ class WordCloudPlugin(Star):
             except Exception as backup_error:
                 logger.error(f"创建备用词云生成器也失败了: {backup_error}")
 
-        # 立即执行初始化
-        asyncio.create_task(self.initialize())
-
     def _get_astrbot_sendable_session_id(self, internal_db_session_id: str) -> str:
         """将插件内部数据库使用的 session_id 转换为 AstrBot 发送消息时可接受的格式"""
         if not internal_db_session_id:
@@ -197,6 +194,22 @@ class WordCloudPlugin(Star):
             f"无法将内部 session ID '{internal_db_session_id}' 转换为 AstrBot 发送格式。将按原样使用。"
         )
         return internal_db_session_id
+
+    def _scheduled_sessions(self, sessions: list[str]) -> dict[str, list[str]]:
+        """Group stored histories by the platform instance and chat they reach."""
+        qq_instances = self.history_manager.onebot_instance_ids()
+        targets: dict[str, list[str]] = {}
+        for session in sessions:
+            if session.startswith("aiocqhttp_group_") and len(qq_instances) != 1:
+                logger.warning("跳过无法确定 OneBot 实例的旧会话 %s", session)
+                continue
+            target = self._get_astrbot_sendable_session_id(session)
+            platform, _, chat = target.partition(":GroupMessage:")
+            if platform in qq_instances and "_" in chat:
+                # OneBot delivers isolated sessions to the last (group) ID.
+                target = f"{platform}:GroupMessage:{chat.rsplit('_', 1)[1]}"
+            targets.setdefault(target, []).append(session)
+        return targets
 
     def _ensure_resource_files(self, data_dir: Path) -> None:
         """
@@ -745,17 +758,8 @@ class WordCloudPlugin(Star):
                 yield event.plain_result("天数必须大于0")
                 return
 
-            # target_session_id = event.unified_msg_origin # 旧的获取方式
-            target_session_id_for_query: str
             group_id_val = event.get_group_id()
-            platform_name = event.get_platform_name()
-            if not platform_name:  # 兜底
-                platform_name = "unknown_platform"
-
-            if group_id_val:  # 命令来自群聊
-                target_session_id_for_query = f"{platform_name}_group_{group_id_val}"
-            else:  # 命令来自私聊
-                target_session_id_for_query = event.unified_msg_origin
+            target_session_id_for_query = self.history_manager.session_for_event(event)
 
             if self.debug_mode:
                 logger.info(
@@ -970,20 +974,11 @@ class WordCloudPlugin(Star):
     async def today_command(self, event: AstrMessageEvent):
         """生成当前会话今天的词云图"""
         try:
-            target_session_id_for_query: str
             group_id_val = event.get_group_id()
-            platform_name = event.get_platform_name()
-            if not platform_name:  # 兜底
-                platform_name = "unknown_platform"
-
-            if group_id_val:  # 命令来自群聊
-                target_session_id_for_query = f"{platform_name}_group_{group_id_val}"
-            else:  # 命令来自私聊
-                target_session_id_for_query = event.unified_msg_origin
+            target_session_id_for_query = self.history_manager.session_for_event(event)
 
             if self.debug_mode:
                 logger.info(f"今日词云生成请求: 会话ID={target_session_id_for_query}")
-                logger.info(f"Event platform_name: {platform_name}")
                 logger.info(f"Event unified_msg_origin: {event.unified_msg_origin}")
                 logger.info(f"Event platform_id: {event.get_platform_id()}")
 
@@ -1319,11 +1314,12 @@ class WordCloudPlugin(Star):
             # 获取活跃会话
             active_sessions = await self.history_manager.get_active_sessions(days)
 
-            for session_id in active_sessions:
+            for session_id, histories in self._scheduled_sessions(active_sessions).items():
                 try:
                     # 如果是群聊，检查是否启用
-                    group_id = self.history_manager.extract_group_id_from_session(
-                        session_id
+                    group_id = (
+                        extract_group_id_from_session(session_id)
+                        if ":group" in session_id.lower() else None
                     )
                     if group_id and not is_group_enabled(group_id, self.enabled_groups):
                         logger.info(f"群 {group_id} 未启用词云功能，跳过自动生成")
@@ -1331,13 +1327,13 @@ class WordCloudPlugin(Star):
 
                     # 获取历史消息 (用于生成词云，仍受limit限制)
                     message_texts = await self.history_manager.get_message_texts(
-                        session_id, days, limit=5000
+                        histories, days, limit=5000
                     )  # 使用与手动命令一致的limit
 
                     # 获取真实的消息总数 (不受limit限制)
                     actual_total_messages = await (
                         self.history_manager.get_message_count_for_days(
-                            session_id, days
+                            histories, days
                         )
                     )
 
@@ -1358,14 +1354,14 @@ class WordCloudPlugin(Star):
                         word_counts, session_id, title=title
                     )
 
-                    # 发送结果
-                    sendable_session_id = self._get_astrbot_sendable_session_id(
-                        session_id
-                    )
-                    await self.scheduler.send_to_session(
-                        sendable_session_id,
-                        f"[自动词云] 这是最近{days}天的聊天词云，共统计了{actual_total_messages}条消息:",
-                        str(path_obj),
+                    if not path_obj:
+                        logger.warning(f"会话 {session_id} 未生成词云图片")
+                        continue
+                    await self.context.send_message(
+                        session_id,
+                        MessageEventResult().message(
+                            f"[自动词云] 这是最近{days}天的聊天词云，共统计了{actual_total_messages}条消息:"
+                        ).file_image(str(path_obj)),
                     )
 
                     # 避免发送过快
@@ -1438,7 +1434,7 @@ class WordCloudPlugin(Star):
                 logger.info(f"发现活跃会话数量: {len(active_sessions)}")
 
                 # 遍历所有活跃会话
-                for session_id in active_sessions:
+                for session_id, histories in self._scheduled_sessions(active_sessions).items():
                     try:
                         # 检查是否是群聊
                         if (
@@ -1474,7 +1470,7 @@ class WordCloudPlugin(Star):
                         # 使用新添加的方法获取指定时间范围内的消息
                         all_messages = await (
                             self.history_manager.get_messages_by_timestamp_range(
-                                session_id=session_id,
+                                session_id=histories,
                                 start_timestamp=start_timestamp,
                                 end_timestamp=end_timestamp,
                                 limit=5000,  # 增加限制以获取更多消息
@@ -1517,9 +1513,7 @@ class WordCloudPlugin(Star):
 
                         logger.debug(f"成功为群 {group_id} 生成词云: {image_path_wc}")
 
-                        sendable_session_id = self._get_astrbot_sendable_session_id(
-                            session_id
-                        )
+                        sendable_session_id = session_id
 
                         try:
                             logger.debug(f"准备发送词云到会话: {sendable_session_id}")
@@ -1611,13 +1605,13 @@ class WordCloudPlugin(Star):
                                         )
 
                                         active_users = await self.history_manager.get_active_users_for_date_range(
-                                            session_id,
+                                            histories,
                                             target_date_start_ts,
                                             target_date_end_ts,
                                             limit=ranking_limit,
                                         )
                                         total_users = await self.history_manager.get_total_users_for_date_range(
-                                            session_id,
+                                            histories,
                                             target_date_start_ts,
                                             target_date_end_ts,
                                         )
